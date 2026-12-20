@@ -3,13 +3,33 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Republish the installer image of an earlier tag for a controlled rollback.
+  # Only tags from v0.4.0 on contain the Dockerfile and the install command.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Tag to republish as deploy-telegram-notifier-production (v0.4.0 or later)
+        required: true
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-image
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: ${{ secrets.DOCKERHUB_USERNAME }}/${{ vars.DOCKERHUB_REPOSITORY }}
+  IMAGE_PREFIX: deploy-telegram-notifier
 
 jobs:
   release:
+    name: GitHub release with static binaries
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -22,7 +42,7 @@ jobs:
           GOOS: linux
         run: |
           for arch in amd64 arm64; do
-            GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o "deploy-telegram-notifier-linux-$arch" ./cmd/deploy-telegram-notifier
+            GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${GITHUB_REF_NAME}" -o "deploy-telegram-notifier-linux-$arch" ./cmd/deploy-telegram-notifier
             sha256sum "deploy-telegram-notifier-linux-$arch" > "deploy-telegram-notifier-linux-$arch.sha256"
           done
       - name: Upload release assets
@@ -40,3 +60,87 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" --generate-notes "${assets[@]}"
           fi
+
+  image:
+    name: Publish the installer image to Docker Hub
+    needs: release
+    # On a tag push the image follows a successful release; on a manual
+    # republish the release job is skipped.
+    if: ${{ !cancelled() && (needs.release.result == 'success' || needs.release.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # Build provenance attestation, verifiable with `gh attestation verify`.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+      - name: Read revision metadata
+        id: revision
+        shell: bash
+        env:
+          REQUESTED_REF: ${{ inputs.ref || github.ref_name }}
+        run: |
+          if [ ! -f Dockerfile ]; then
+            echo "::error::$REQUESTED_REF has no Dockerfile: only v0.4.0 and later can be published as an image."
+            exit 1
+          fi
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "version=$(git describe --tags --exact-match 2>/dev/null || git describe --tags --always)"
+            echo "commit=$(git log -1 --format=%s)"
+            echo "author=$(git log -1 --format=%an)"
+            echo "branch=${REQUESTED_REF}"
+            echo "pipeline_url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # amd64 only, like the other images followed by docker-digest-updater;
+      # arm64 hosts can use the binaries of the GitHub release.
+      - name: Build and push the installer image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          push: true
+          provenance: false
+          build-args: |
+            VERSION=${{ steps.revision.outputs.version }}
+          tags: |
+            ${{ env.IMAGE_REPOSITORY }}:${{ env.IMAGE_PREFIX }}-production
+            ${{ env.IMAGE_REPOSITORY }}:${{ env.IMAGE_PREFIX }}-${{ steps.revision.outputs.sha }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.revision.outputs.version }}
+            org.opencontainers.image.revision=${{ steps.revision.outputs.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            io.github.deploy-notifier.repository=${{ github.repository }}
+            io.github.deploy-notifier.branch=${{ steps.revision.outputs.branch }}
+            io.github.deploy-notifier.build-number=${{ github.run_number }}
+            io.github.deploy-notifier.run-id=${{ github.run_id }}
+            io.github.deploy-notifier.pipeline-url=${{ steps.revision.outputs.pipeline_url }}
+            io.github.deploy-notifier.commit=${{ steps.revision.outputs.commit }}
+            io.github.deploy-notifier.author=${{ steps.revision.outputs.author }}
+          cache-from: type=gha,scope=installer
+          cache-to: type=gha,mode=max,scope=installer
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: index.docker.io/${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+      - name: Retain recent Docker Hub rollback images
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_REPOSITORY: ${{ vars.DOCKERHUB_REPOSITORY }}
+          DOCKERHUB_IMAGE_PREFIX: ${{ env.IMAGE_PREFIX }}
+          DOCKERHUB_IMAGE_RETENTION_COUNT: ${{ vars.DOCKERHUB_IMAGE_RETENTION_COUNT || '3' }}
+          DOCKERHUB_CLEANUP_TOKEN: ${{ secrets.DOCKERHUB_CLEANUP_TOKEN }}
+        run: bash scripts/prune-dockerhub-tags.sh
