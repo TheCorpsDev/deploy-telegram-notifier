@@ -1,6 +1,6 @@
 # Deploy Telegram Notifier
 
-`deploy-telegram-notifier` is a small, static Go CLI for deployment events produced by a Docker Compose updater. It has no listening port, database, container, or runtime dependency beyond the Linux binary.
+`deploy-telegram-notifier` is a small, static Go CLI for deployment events produced by a Docker Compose updater. It has no listening port, database, or runtime dependency beyond the Linux binary. An optional installer image delivers that binary to the host and keeps it up to date through the same updater (see [docs/UPDATER-INTEGRATION.md](docs/UPDATER-INTEGRATION.md)).
 
 It receives Docker image inspection JSON on standard input, groups the services that belong to the same GitHub Actions run, checks the public health URL once all services are healthy, and sends one Telegram message per completed release. Failures are sent immediately and deduplicated.
 
@@ -42,19 +42,23 @@ deploy-telegram-notifier sweep
 docker image inspect example/image:tag | deploy-telegram-notifier pending --project worth-split
 deploy-telegram-notifier history --project worth-split
 deploy-telegram-notifier test --scenario recovery --app-url https://example.com
+deploy-telegram-notifier version
+deploy-telegram-notifier install --target /host-bin [--hold | --check]
 ```
 
 `event` accepts `started`, `succeeded`, and `failed`. A failure event may use `--previous-online` when the old container was kept running and `--reason` for a short, non-sensitive diagnostic. `sweep` reports a deployment delay after five minutes by default, then an incomplete release after ten minutes. Configure the first threshold with `DEPLOY_NOTIFIER_DELAY_THRESHOLD`.
 When several pushes land close together, a newer release of the same project and repository supersedes the older pending ones: they stay silent and the newer message lists them under `Supersedes`.
 `pending` is used by the updater to retry only releases that previously failed their final readiness check.
 `history` prints the release events kept locally for up to 30 days. It is intentionally a local operational history, not a database or central audit system.
+`version` prints the version set at build time. `install` copies the running executable to `<target>/deploy-telegram-notifier` atomically; `--hold` then waits for `SIGTERM`, and `--check` only verifies that the installed copy has the same SHA-256. Neither needs the Telegram configuration: they are the installer image's command and health check.
 `test --scenario failure|recovery|delayed|rollback` sends synthetic Telegram events through the same state machine without touching Docker, migrations, or a real project. `rollback` sends the preceding two synthetic successful deploys as context, then the rollback result.
 
 ## Build and release
 
 ```bash
 go test ./...
-CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o deploy-telegram-notifier ./cmd/deploy-telegram-notifier
+CGO_ENABLED=0 go build -trimpath -ldflags='-s -w -X main.version=dev' -o deploy-telegram-notifier ./cmd/deploy-telegram-notifier
+docker build --build-arg VERSION=dev -t deploy-telegram-notifier:dev .
 ```
 
-The release workflow publishes Linux `amd64` and `arm64` binaries and checksums when a `v*` tag is pushed.
+When a `v*` tag is pushed, the release workflow publishes Linux `amd64` and `arm64` binaries with checksums, then the `amd64` installer image as `<user>/<repository>:deploy-telegram-notifier-production` and `deploy-telegram-notifier-<commit sha>`, with a build provenance attestation. It needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets and the `DOCKERHUB_REPOSITORY` variable; with an optional `DOCKERHUB_CLEANUP_TOKEN` it keeps only the newest `DOCKERHUB_IMAGE_RETENTION_COUNT` (default 3) commit tags. Running the workflow manually with an earlier tag republishes that version for a rollback.

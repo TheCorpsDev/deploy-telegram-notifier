@@ -40,3 +40,28 @@ jobs:
           for arch in amd64 arm64; do
             GOARCH="$arch" go build -trimpath -ldflags='-s -w' -o /dev/null ./cmd/deploy-telegram-notifier
           done
+
+  image:
+    name: Installer image smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the installer image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          build-args: VERSION=ci-${{ github.sha }}
+          tags: deploy-telegram-notifier:ci
+          cache-from: type=gha,scope=installer
+      - name: Install with the production container restrictions
+        run: |
+          # Docker creates the missing directory as root, as on the server:
+          # with cap_drop ALL the container cannot write to a runner-owned one.
+          target="$RUNNER_TEMP/host-bin"
+          flags=(--rm --read-only --cap-drop ALL --network none --security-opt no-new-privileges:true -v "$target:/host-bin")
+          docker run "${flags[@]}" deploy-telegram-notifier:ci install --target /host-bin
+          docker run "${flags[@]}" deploy-telegram-notifier:ci install --target /host-bin --check
+          test "$("$target/deploy-telegram-notifier" version)" = "ci-${GITHUB_SHA}"
+          test "$(docker inspect -f '{{json .Config.Healthcheck.Test}}' deploy-telegram-notifier:ci)" = '["CMD","/deploy-telegram-notifier","install","--target","/host-bin","--check"]'
