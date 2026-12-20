@@ -116,7 +116,24 @@ type dockerImage struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		fatal("usage: deploy-telegram-notifier <event|pending|sweep|history|test>")
+		fatal("usage: deploy-telegram-notifier <event|pending|sweep|history|test|install|version>")
+	}
+	// version and install never talk to Telegram: they run inside the
+	// installer container, which has no notifier configuration.
+	switch os.Args[1] {
+	case "version":
+		fmt.Println(version)
+		return
+	case "install":
+		terminated := notifyTermination()
+		executable, err := os.Executable()
+		if err == nil {
+			err = runInstall(os.Args[2:], executable, os.Stdout, terminated)
+		}
+		if err != nil {
+			fatal(err.Error())
+		}
+		return
 	}
 	cfg, err := loadConfig()
 	if err != nil {
