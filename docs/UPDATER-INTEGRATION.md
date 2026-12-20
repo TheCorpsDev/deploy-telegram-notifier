@@ -4,19 +4,80 @@ The notifier is intentionally a CLI, not a daemon. The updater calls it after a 
 
 ## VPS installation
 
+The updater executes the notifier from the host, through `DEPLOY_TELEGRAM_NOTIFIER_BIN`. The binary can reach the host in two ways: through the installer container, which keeps it up to date with the same digest-based mechanism as the applications, or as a release binary installed by hand.
+
+Both share the same configuration and state:
+
+```bash
+sudo install -d -m 700 /var/lib/deploy-telegram-notifier
+sudo install -m 600 deploy/deploy-telegram-notifier.env.example /etc/deploy-telegram-notifier.env
+sudoedit /etc/deploy-telegram-notifier.env
+```
+
+### Installer container (recommended)
+
+The image `<user>/<repository>:deploy-telegram-notifier-production` contains only the static binary. Its default command, `install --target /host-bin --hold`, copies the binary into the mounted host directory (temporary file, mode `0755`, fsync, atomic rename) and then idles until `SIGTERM`. Its health check, `install --target /host-bin --check`, is healthy only when the host copy has the same SHA-256 as the image binary. The container has no network, a read-only root filesystem and no capabilities; it never receives the Telegram token.
+
+```bash
+sudo install -d -m 755 /opt/apps/deploy-telegram-notifier
+sudo install -m 644 deploy/compose.yml /opt/apps/deploy-telegram-notifier/compose.yml
+sudo install -m 644 deploy/compose.env.example /opt/apps/deploy-telegram-notifier/.env
+sudoedit /opt/apps/deploy-telegram-notifier/.env
+docker compose -f /opt/apps/deploy-telegram-notifier/compose.yml up -d
+```
+
+Leave `bin/` to Docker: it creates the directory owned by root, and the container (root without capabilities) can write only to a root-owned directory. Mount the directory rather than the file, otherwise the atomic rename cannot replace the binary.
+
+Check that the container is healthy and that the host copy matches the image:
+
+```bash
+docker inspect -f '{{.State.Health.Status}}' deploy_telegram_notifier
+/opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier version
+```
+
+Then point the updater at the installed copy and restart it while no deployment is in progress:
+
+```bash
+sudo install -d -m 755 /etc/systemd/system/docker-digest-updater.service.d
+sudo install -m 644 deploy/docker-digest-updater.override.conf /etc/systemd/system/docker-digest-updater.service.d/deploy-telegram-notifier.conf
+sudo systemctl daemon-reload
+sudo systemctl restart docker-digest-updater.service
+sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test'
+```
+
+From then on a new `v*` tag publishes the image, and the updater deploys it like any other service: it sends `started` with the old binary, recreates the container, which installs the new binary, waits for the health check and sends `succeeded` with the new binary. Telegram receives a `Deploy Succeeded` message for the project `deploy-telegram-notifier`.
+
+Until the first installation the binary does not exist and the updater simply skips notifications (it only runs an executable file). If an installation fails, the previous binary stays in place and the health check turns unhealthy, so the updater reports the failure with the binary that is still working.
+
+#### Moving from a manually installed binary
+
+Keep `/usr/local/bin/deploy-telegram-notifier` as a fallback. Going back only takes setting `DEPLOY_TELEGRAM_NOTIFIER_BIN=/usr/local/bin/deploy-telegram-notifier` in the drop-in again, followed by `daemon-reload` and a restart of the updater.
+
+#### Rollback
+
+Run the `Release` workflow manually with `ref` set to an earlier tag: it republishes that version as `deploy-telegram-notifier-production`, and the updater installs it. Only tags from `v0.4.0` on contain the installer; older versions are rolled back through the manual fallback above. The notifier reports a republished revision that was already online as a rollback. Every release, and every version you roll back to, must read the `state.json` written by the others; keep state changes backward compatible.
+
+#### Verifying the image
+
+The release workflow records a GitHub build provenance attestation for every image. Before trusting a published image, for example after a rollback or a credential change, verify it from any machine logged in to Docker Hub:
+
+```bash
+gh attestation verify oci://index.docker.io/<user>/<repository>:deploy-telegram-notifier-production \
+  --repo TheCorpsDev/deploy-telegram-notifier
+```
+
+The installed binary runs as root on the host, so anyone able to push this tag can run code there: keep the Docker Hub token restricted to the publishing workflow.
+
+### Manual binary
+
 Install a release binary and verify its checksum before making it executable:
 
 ```bash
+sha256sum -c deploy-telegram-notifier-linux-amd64.sha256
 sudo install -m 755 deploy-telegram-notifier-linux-amd64 /usr/local/bin/deploy-telegram-notifier
-sudo install -d -m 700 /var/lib/deploy-telegram-notifier
-sudo install -m 600 deploy/deploy-telegram-notifier.env.example /etc/deploy-telegram-notifier.env
-sudo install -d -m 755 /etc/systemd/system/docker-digest-updater.service.d
-sudo install -m 644 deploy/docker-digest-updater.override.conf /etc/systemd/system/docker-digest-updater.service.d/deploy-telegram-notifier.conf
-sudoedit /etc/deploy-telegram-notifier.env
-sudo systemctl daemon-reload
-sudo systemctl restart docker-digest-updater.service
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /usr/local/bin/deploy-telegram-notifier test'
 ```
+
+Then install the drop-in as above, with `DEPLOY_TELEGRAM_NOTIFIER_BIN=/usr/local/bin/deploy-telegram-notifier`, and repeat these steps for every release.
 
 For a user systemd service, put the same environment variables in the user service environment instead of a root-owned file and set `DEPLOY_TELEGRAM_NOTIFIER_BIN` to the installed binary.
 
@@ -46,12 +107,12 @@ The project image workflow must add the OCI labels listed in the main README. Th
 
 ## Safe notification tests
 
-Load the protected environment and run a synthetic scenario. These commands only write isolated `deploy-notifier-test-*` entries to the notifier state; they do not use Docker or modify a deployed application.
+Load the protected environment and run a synthetic scenario with the binary the updater uses (`/opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier` with the installer container, `/usr/local/bin/deploy-telegram-notifier` otherwise). These commands only write isolated `deploy-notifier-test-*` entries to the notifier state; they do not use Docker or modify a deployed application.
 
 ```bash
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /usr/local/bin/deploy-telegram-notifier test --scenario failure'
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /usr/local/bin/deploy-telegram-notifier test --scenario recovery'
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /usr/local/bin/deploy-telegram-notifier test --scenario delayed'
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /usr/local/bin/deploy-telegram-notifier test --scenario rollback'
+sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario failure'
+sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario recovery'
+sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario delayed'
+sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario rollback'
 ```
 - `sweep` reports an incomplete release after ten minutes and removes state older than thirty days.
