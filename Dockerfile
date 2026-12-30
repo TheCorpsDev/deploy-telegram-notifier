@@ -4,7 +4,7 @@
 # directory mounted at /host-bin, where docker-digest-updater executes it. The
 # container never sends notifications itself. See docs/UPDATER-INTEGRATION.md.
 
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG VERSION=dev
