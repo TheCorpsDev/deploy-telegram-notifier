@@ -30,5 +30,8 @@ services:
       auto-update.env-file: /opt/apps/deploy-telegram-notifier/.env
       auto-update.image: ${DOCKERHUB_USERNAME}/${DOCKERHUB_REPOSITORY}:deploy-telegram-notifier-production
       auto-update.service: installer
+      # The binary runs as root on the host: the updater installs only images
+      # attested by this workflow. In a fork, use your own repository.
+      auto-update.verify-workflow: TheCorpsDev/deploy-telegram-notifier/.github/workflows/release.yml
       auto-update.notify-project: deploy-telegram-notifier
       auto-update.notify-services: installer

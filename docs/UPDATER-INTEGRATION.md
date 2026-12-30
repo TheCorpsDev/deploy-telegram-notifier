@@ -59,14 +59,29 @@ Run the `Release` workflow manually with `ref` set to an earlier tag: it republi
 
 #### Verifying the image
 
-The release workflow records a GitHub build provenance attestation for every image. Before trusting a published image, for example after a rollback or a credential change, verify it from any machine logged in to Docker Hub:
+The installed binary runs as root on the host, so anyone able to push this tag could run code there. The release workflow therefore records a GitHub build provenance attestation for every image, and the updater checks it before pulling. The check is requested by this label in `deploy/compose.yml`:
+
+```yaml
+auto-update.verify-workflow: TheCorpsDev/deploy-telegram-notifier/.github/workflows/release.yml
+```
+
+An updater that supports the label fetches the attestation of the new digest from the public GitHub API and verifies it with `cosign` (2.6 or later, `apt install cosign`). It accepts only SLSA provenance signed by that workflow, run on `main` or on a `v*` tag. Anything else, including a network error or a missing `cosign`, keeps the running version. The image is pushed shortly before it is attested, so the updater retries quietly for ten minutes before it reports a `provenance verification` failure.
+
+The updater reads the label from the running container. After adding it to an existing installation, recreate the container and check it:
+
+```bash
+docker compose -f /opt/apps/deploy-telegram-notifier/compose.yml up -d
+docker inspect -f '{{index .Config.Labels "auto-update.verify-workflow"}}' deploy_telegram_notifier
+```
+
+An updater without support for the label ignores it. The first `docker compose up -d` is not checked either: verify that image by hand, from any machine logged in to Docker Hub:
 
 ```bash
 gh attestation verify oci://index.docker.io/<user>/<repository>:deploy-telegram-notifier-production \
   --repo TheCorpsDev/deploy-telegram-notifier
 ```
 
-The installed binary runs as root on the host, so anyone able to push this tag can run code there: keep the Docker Hub token restricted to the publishing workflow.
+In any case, keep the Docker Hub token restricted to the publishing workflow.
 
 ### Manual binary
 
