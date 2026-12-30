@@ -157,6 +157,40 @@ func TestFailedPullThenSuccessIsOneRecoveredRelease(t *testing.T) {
 	}
 }
 
+// Each service has its own image, so its own digest: the failure of one must
+// join the release that the other has already opened.
+func TestFailedPullJoinsTheReleaseOpenedByAnotherService(t *testing.T) {
+	telegram, messages := recordingTelegram(t)
+	cfg := testConfig(t, telegram.URL)
+	now := cfg.Now()
+	cfg.Now = func() time.Time { return now }
+	send := func(service, status, stage string, known bool) {
+		ev := releaseEvent(cfg, service, status, stage, "api", "web")
+		ev.ReleaseFallback = "sha256:" + service
+		if !known {
+			ev.Metadata = metadata{}
+		}
+		mustProcess(t, cfg, ev)
+	}
+	send("api", "succeeded", "healthcheck", true)
+	send("web", "failed", "pull", false)
+	now = now.Add(time.Minute)
+	send("web", "started", "pull", true)
+	send("web", "succeeded", "healthcheck", true)
+	sweepFor(t, &cfg, &now, 20)
+
+	if len(*messages) != 2 || !strings.Contains((*messages)[0], "Deploy Failed") || !strings.Contains((*messages)[1], "Deploy Recovered") {
+		t.Fatalf("unexpected messages: %s", titles(*messages))
+	}
+	st, err := loadState(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Releases) != 1 || st.Releases["demo:7"] == nil {
+		t.Fatalf("the two records were not merged: %#v", st.Releases)
+	}
+}
+
 func TestReportedFailureIsNotRepeatedBySweep(t *testing.T) {
 	telegram, messages := recordingTelegram(t)
 	cfg := testConfig(t, telegram.URL)
