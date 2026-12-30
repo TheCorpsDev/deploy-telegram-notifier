@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"html"
@@ -18,12 +19,18 @@ import (
 )
 
 const (
+	defaultEnvFile  = "/etc/deploy-telegram-notifier.env"
 	defaultStateDir = "/var/lib/deploy-telegram-notifier"
 	stateFileName   = "state.json"
 	stateMaxAge     = 30 * 24 * time.Hour
 	releaseTimeout  = 10 * time.Minute
 	delayThreshold  = 5 * time.Minute
+
+	// Telegram accepts 4096 UTF-16 units, at most two for each character.
+	plainMessageLimit = 2000
 )
+
+var errCorruptState = errors.New("the state file is not valid")
 
 type config struct {
 	BotToken       string
@@ -96,6 +103,9 @@ type release struct {
 
 type state struct {
 	Releases map[string]*release `json:"releases"`
+	// saved is the content of the state file, so that saveState can skip the
+	// write when nothing changed.
+	saved []byte
 }
 
 type notification struct {
@@ -164,13 +174,61 @@ func fatal(message string) {
 	os.Exit(1)
 }
 
+// loadSettings returns the lookup used for every setting: the process
+// environment first, then the protected configuration file. The notifier reads
+// the file itself so that the updater does not need the bot token in its own
+// environment, which every command it starts would inherit.
+func loadSettings() (func(string) string, error) {
+	path := os.Getenv("DEPLOY_NOTIFIER_ENV_FILE")
+	required := path != ""
+	if !required {
+		path = defaultEnvFile
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil && required {
+		return nil, fmt.Errorf("read DEPLOY_NOTIFIER_ENV_FILE: %w", err)
+	}
+	values := parseEnvFile(string(contents))
+	return func(name string) string {
+		if value := os.Getenv(name); value != "" {
+			return value
+		}
+		return values[name]
+	}, nil
+}
+
+// parseEnvFile reads the KEY=VALUE lines of a systemd environment file.
+func parseEnvFile(contents string) map[string]string {
+	values := map[string]string{}
+	for _, line := range strings.Split(contents, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		name, value, found := strings.Cut(line, "=")
+		if !found {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		values[strings.TrimSpace(name)] = value
+	}
+	return values
+}
+
 func loadConfig() (config, error) {
-	stateDir := os.Getenv("DEPLOY_NOTIFIER_STATE_DIR")
+	getenv, err := loadSettings()
+	if err != nil {
+		return config{}, err
+	}
+	stateDir := getenv("DEPLOY_NOTIFIER_STATE_DIR")
 	if stateDir == "" {
 		stateDir = defaultStateDir
 	}
 	delay := delayThreshold
-	if value := os.Getenv("DEPLOY_NOTIFIER_DELAY_THRESHOLD"); value != "" {
+	if value := getenv("DEPLOY_NOTIFIER_DELAY_THRESHOLD"); value != "" {
 		parsed, err := time.ParseDuration(value)
 		if err != nil || parsed <= 0 {
 			return config{}, fmt.Errorf("DEPLOY_NOTIFIER_DELAY_THRESHOLD must be a positive duration")
@@ -178,13 +236,13 @@ func loadConfig() (config, error) {
 		delay = parsed
 	}
 	cfg := config{
-		BotToken:       os.Getenv("TELEGRAM_BOT_TOKEN"),
-		ChatID:         os.Getenv("TELEGRAM_CHAT_ID"),
-		ThreadID:       os.Getenv("TELEGRAM_MESSAGE_THREAD_ID"),
+		BotToken:       getenv("TELEGRAM_BOT_TOKEN"),
+		ChatID:         getenv("TELEGRAM_CHAT_ID"),
+		ThreadID:       getenv("TELEGRAM_MESSAGE_THREAD_ID"),
 		StateDir:       stateDir,
-		AppURL:         os.Getenv("DEPLOY_NOTIFIER_APP_URL"),
+		AppURL:         getenv("DEPLOY_NOTIFIER_APP_URL"),
 		DelayThreshold: delay,
-		TelegramAPIURL: os.Getenv("TELEGRAM_API_BASE_URL"),
+		TelegramAPIURL: getenv("TELEGRAM_API_BASE_URL"),
 		HTTPClient:     &http.Client{Timeout: 10 * time.Second},
 		Now:            func() time.Time { return time.Now().UTC() },
 	}
@@ -241,7 +299,7 @@ func runEvent(cfg config, args []string, input io.Reader) error {
 }
 
 func runSweep(cfg config) error {
-	st, err := loadState(cfg)
+	st, err := openState(cfg)
 	if err != nil {
 		return err
 	}
@@ -249,17 +307,16 @@ func runSweep(cfg config) error {
 	cleanup(st, now)
 	var notifications []notification
 	for key, rel := range st.Releases {
-		if rel.NotifiedSuccess || rel.SupersededBy != "" {
+		// A reported failure already told that this release is not online: a
+		// delay or timeout message about it would only repeat the news.
+		if rel.NotifiedSuccess || rel.SupersededBy != "" || hasNotifiedFailure(rel) {
 			continue
 		}
 		if now.Sub(rel.StartedAt) >= cfg.DelayThreshold && !rel.NotifiedDelayed {
 			notifications = append(notifications, notification{Kind: "delayed", ReleaseKey: key})
 		}
 		if now.Sub(rel.StartedAt) >= releaseTimeout {
-			failureKey := "incomplete"
-			if !rel.NotifiedFailures[failureKey] {
-				notifications = append(notifications, notification{Kind: "failure", ReleaseKey: key, FailureKey: failureKey, Stage: "release incomplete", Reason: "not all services reached a healthy state before the timeout"})
-			}
+			notifications = append(notifications, notification{Kind: "incomplete", ReleaseKey: key, FailureKey: "incomplete", Stage: "release incomplete"})
 		}
 	}
 	return persistAndSend(cfg, st, notifications)
@@ -300,8 +357,9 @@ func runHistory(cfg config, args []string) error {
 }
 
 // runPending exits successfully only while a known release still needs a
-// terminal notification. The updater uses it to retry a failed health check
-// without turning ordinary 30-second polling into uptime monitoring.
+// terminal notification. The updater asks at every cycle, for containers that
+// already run the latest image: this is how it retries a failed health check
+// without turning its polling into uptime monitoring.
 func runPending(cfg config, args []string, input io.Reader) error {
 	flags := flag.NewFlagSet("pending", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -316,22 +374,37 @@ func runPending(cfg config, args []string, input io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("read image metadata: %w", err)
 	}
-	releaseID := meta.RunID
-	if releaseID == "" {
-		releaseID = meta.Revision
-	}
-	if releaseID == "" {
+	if meta.RunID == "" && meta.Revision == "" {
 		return fmt.Errorf("release metadata is unavailable")
 	}
 	st, err := loadState(cfg)
 	if err != nil {
 		return err
 	}
-	rel := st.Releases[*project+":"+releaseID]
+	rel := findRelease(st, *project, meta)
 	if rel == nil || rel.NotifiedSuccess || rel.SupersededBy != "" {
 		return fmt.Errorf("release is not pending")
 	}
 	return nil
+}
+
+// findRelease looks up the release of a running image. Without a run ID the
+// events are stored under the image digest, which the image does not contain:
+// the latest release of the same revision is the one.
+func findRelease(st *state, project string, meta metadata) *release {
+	if meta.RunID != "" {
+		return st.Releases[project+":"+meta.RunID]
+	}
+	var latest *release
+	for _, rel := range st.Releases {
+		if rel.Project != project || rel.Metadata.RunID != "" || rel.Metadata.Revision != meta.Revision {
+			continue
+		}
+		if latest == nil || rel.StartedAt.After(latest.StartedAt) {
+			latest = rel
+		}
+	}
+	return latest
 }
 
 func runTest(cfg config, args []string) error {
@@ -356,6 +429,15 @@ func runTest(cfg config, args []string) error {
 		fmt.Println("test notification sent")
 		return nil
 	}
+
+	// The scenarios move the clock and rewrite the state: they work on a
+	// temporary copy, so they never touch a deployment in progress.
+	stateDir, err := os.MkdirTemp("", "deploy-notifier-test-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stateDir)
+	cfg.StateDir = stateDir
 
 	now := cfg.Now()
 	runID := fmt.Sprintf("test-%s-%d", *scenario, now.UnixNano())
@@ -416,7 +498,7 @@ func runTest(cfg config, args []string) error {
 }
 
 func process(cfg config, ev event) error {
-	st, err := loadState(cfg)
+	st, err := openState(cfg)
 	if err != nil {
 		return err
 	}
@@ -472,7 +554,9 @@ func getRelease(st *state, ev event) (string, *release) {
 		releaseID = "unknown"
 	}
 	key := ev.Project + ":" + releaseID
+	early := takeEarlyRelease(st, ev, key)
 	if existing := st.Releases[key]; existing != nil {
+		existing.absorb(early)
 		return key, existing
 	}
 	rel := &release{
@@ -485,9 +569,47 @@ func getRelease(st *state, ev event) (string, *release) {
 		rel.PreviousReleaseID = previous.ReleaseID
 		rel.Rollback = ev.Metadata.Revision != "" && ev.Metadata.Revision != previous.Metadata.Revision && hasSuccessfulRevision(st, ev.Project, ev.Metadata.Revision)
 	}
+	rel.absorb(early)
 	supersede(st, key, rel)
 	st.Releases[key] = rel
 	return key, rel
+}
+
+// takeEarlyRelease removes and returns what was recorded about this image
+// before its metadata was available. A failed pull knows only the digest; when
+// the same digest is deployed later, its events carry the run ID and the two
+// records are one release.
+func takeEarlyRelease(st *state, ev event, key string) *release {
+	earlyKey := ev.Project + ":" + ev.ReleaseFallback
+	early := st.Releases[earlyKey]
+	if early == nil || earlyKey == key {
+		return nil
+	}
+	delete(st.Releases, earlyKey)
+	return early
+}
+
+// absorb merges the history of an early release, so that a success after a
+// reported failure is announced as a recovery.
+func (rel *release) absorb(early *release) {
+	if early == nil {
+		return
+	}
+	if early.StartedAt.Before(rel.StartedAt) {
+		rel.StartedAt = early.StartedAt
+	}
+	for service, status := range early.Services {
+		if _, known := rel.Services[service]; !known {
+			rel.Services[service] = status
+		}
+	}
+	for failure := range early.NotifiedFailures {
+		rel.NotifiedFailures[failure] = true
+	}
+	rel.NotifiedDelayed = rel.NotifiedDelayed || early.NotifiedDelayed
+	if early.LastFailureAt.After(rel.LastFailureAt) {
+		rel.LastFailureStage, rel.LastFailureAt = early.LastFailureStage, early.LastFailureAt
+	}
 }
 
 // supersede links a newly seen release to the other releases of the same
@@ -634,13 +756,33 @@ func persistAndSend(cfg config, st *state, notifications []notification) error {
 			rel.NotifiedSuccess = true
 		case "delayed":
 			rel.NotifiedDelayed = true
-		case "failure":
+		case "failure", "incomplete":
 			rel.NotifiedFailures[item.FailureKey] = true
 			rel.LastFailureStage = item.Stage
 			rel.LastFailureAt = cfg.Now()
 		}
 	}
 	return saveState(cfg, st)
+}
+
+// openState loads the state for a command that is going to update it. A
+// damaged file would silence every future notification, so it is set aside,
+// reported once, and replaced by an empty state.
+func openState(cfg config) (*state, error) {
+	st, err := loadState(cfg)
+	if !errors.Is(err, errCorruptState) {
+		return st, err
+	}
+	path := filepath.Join(cfg.StateDir, stateFileName)
+	if renameErr := os.Rename(path, path+".corrupt"); renameErr != nil {
+		return nil, fmt.Errorf("%w, and it cannot be set aside: %v", err, renameErr)
+	}
+	fmt.Fprintln(os.Stderr, "deploy-telegram-notifier: state reset:", err)
+	message := "<b>🟠 Deploy Notifier State Reset</b>\n\nThe state file was damaged. It is kept as " + html.EscapeString(path) + ".corrupt and the release history starts again."
+	if sendErr := sendTelegram(cfg, message, "", ""); sendErr != nil {
+		fmt.Fprintln(os.Stderr, "deploy-telegram-notifier: Telegram delivery failed:", sendErr)
+	}
+	return &state{Releases: map[string]*release{}}, nil
 }
 
 func loadState(cfg config) (*state, error) {
@@ -654,14 +796,18 @@ func loadState(cfg config) (*state, error) {
 	if err != nil {
 		return nil, err
 	}
-	st := &state{}
+	st := &state{saved: contents}
 	if err := json.Unmarshal(contents, st); err != nil {
-		return nil, fmt.Errorf("decode state: %w", err)
+		return nil, fmt.Errorf("%w: %v", errCorruptState, err)
 	}
 	if st.Releases == nil {
 		st.Releases = map[string]*release{}
 	}
-	for _, rel := range st.Releases {
+	for key, rel := range st.Releases {
+		if rel == nil {
+			delete(st.Releases, key)
+			continue
+		}
 		if rel.Services == nil {
 			rel.Services = map[string]serviceState{}
 		}
@@ -677,6 +823,9 @@ func saveState(cfg config, st *state) error {
 	if err != nil {
 		return err
 	}
+	if bytes.Equal(contents, st.saved) {
+		return nil
+	}
 	temp, err := os.CreateTemp(cfg.StateDir, ".state-*.json")
 	if err != nil {
 		return err
@@ -691,10 +840,19 @@ func saveState(cfg config, st *state) error {
 		temp.Close()
 		return err
 	}
+	// Without this, a power loss right after the rename can leave an empty file.
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempName, filepath.Join(cfg.StateDir, stateFileName))
+	if err := os.Rename(tempName, filepath.Join(cfg.StateDir, stateFileName)); err != nil {
+		return err
+	}
+	st.saved = contents
+	return nil
 }
 
 func cleanup(st *state, now time.Time) {
@@ -824,6 +982,8 @@ func formatNotification(rel *release, item notification, now time.Time) string {
 		return "<b>↩️ Rollback Succeeded</b>\n\n" + details(rel, "") + "\nFrom: " + html.EscapeString(shortRevision(rel.PreviousRevision)) + "\nTo: " + html.EscapeString(shortRevision(rel.Metadata.Revision)) + "\nDuration: " + html.EscapeString(now.Sub(rel.StartedAt).Round(time.Second).String()) + "\nServices: " + html.EscapeString(strings.Join(rel.ExpectedServices, ", "))
 	case "delayed":
 		return "<b>🟠 Deploy Delayed</b>\n\n" + details(rel, "") + "\nWaiting for: " + html.EscapeString(strings.Join(waitingServices(rel), ", ")) + "\nElapsed: " + html.EscapeString(now.Sub(rel.StartedAt).Round(time.Second).String())
+	case "incomplete":
+		return "<b>🔴 Deploy Failed</b>\n\n" + details(rel, "") + "\nStage: " + html.EscapeString(item.Stage) + "\nWaiting for: " + html.EscapeString(strings.Join(waitingServices(rel), ", ")) + "\nElapsed: " + html.EscapeString(now.Sub(rel.StartedAt).Round(time.Second).String())
 	default:
 		message := "<b>🔴 Deploy Failed</b>\n\n" + details(rel, "") + "\nService: " + html.EscapeString(item.Service) + "\nStage: " + html.EscapeString(item.Stage)
 		if item.Reason != "" {
@@ -912,34 +1072,81 @@ func sendTelegram(cfg config, message, pipelineURL, appURL string) error {
 	if len(buttons) > 0 {
 		payload["reply_markup"] = keyboard{InlineKeyboard: [][]button{buttons}}
 	}
+	err := postTelegram(cfg, payload)
+	var refused *telegramError
+	if !errors.As(err, &refused) || refused.Status != http.StatusBadRequest {
+		return err
+	}
+	// Telegram refuses this very message, for example because it is too long
+	// or a button URL is not acceptable. Sending it again would never work, so
+	// the text goes out alone. If that is refused too, the problem is the chat.
+	delete(payload, "parse_mode")
+	delete(payload, "reply_markup")
+	payload["text"] = plainText(message)
+	if plainErr := postTelegram(cfg, payload); plainErr != nil {
+		return plainErr
+	}
+	fmt.Fprintln(os.Stderr, "deploy-telegram-notifier: sent as plain text:", err)
+	return nil
+}
+
+func plainText(message string) string {
+	return truncate(html.UnescapeString(strings.NewReplacer("<b>", "", "</b>", "").Replace(message)), plainMessageLimit)
+}
+
+type telegramError struct {
+	Status      int
+	Description string
+}
+
+func (e *telegramError) Error() string {
+	return fmt.Sprintf("Telegram returned HTTP %d: %s", e.Status, fallback(e.Description, "no description"))
+}
+
+func postTelegram(cfg config, payload map[string]any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
 	request, err := http.NewRequest(http.MethodPost, strings.TrimRight(cfg.TelegramAPIURL, "/")+"/bot"+cfg.BotToken+"/sendMessage", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return withoutToken(cfg, err)
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := cfg.HTTPClient.Do(request)
+	// The Bot API never redirects; following one would send the URL, and the
+	// token in it, to another address.
+	client := *cfg.HTTPClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(request)
 	if err != nil {
-		return err
+		return withoutToken(cfg, err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("Telegram returned HTTP %d", response.StatusCode)
-	}
 	var result struct {
 		OK          bool   `json:"ok"`
 		Description string `json:"description"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-		return err
+	decodeErr := json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&result)
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return &telegramError{Status: response.StatusCode, Description: result.Description}
+	}
+	if decodeErr != nil {
+		return withoutToken(cfg, decodeErr)
 	}
 	if !result.OK {
-		return fmt.Errorf("Telegram rejected message: %s", result.Description)
+		return &telegramError{Status: response.StatusCode, Description: result.Description}
 	}
 	return nil
+}
+
+// withoutToken makes an HTTP error safe to log. The Bot API has the token in
+// the URL, and Go puts the URL in its errors.
+func withoutToken(cfg config, err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	return errors.New(strings.ReplaceAll(err.Error(), cfg.BotToken, "[token]"))
 }
 
 func validHTTPURL(value string) bool {
