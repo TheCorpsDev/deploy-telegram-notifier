@@ -6,7 +6,7 @@ It receives Docker image inspection JSON on standard input, groups the services 
 
 ## Configuration
 
-Create `/etc/deploy-telegram-notifier.env` with permissions `0600`:
+Create `/etc/deploy-telegram-notifier.env` with permissions `0600`. The notifier reads it at every run; a variable already set in its environment takes precedence, and `DEPLOY_NOTIFIER_ENV_FILE` selects another file:
 
 ```dotenv
 TELEGRAM_BOT_TOKEN=123456:replace-with-the-bot-token
@@ -46,12 +46,12 @@ deploy-telegram-notifier version
 deploy-telegram-notifier install --target /host-bin [--hold | --check]
 ```
 
-`event` accepts `started`, `succeeded`, and `failed`. A failure event may use `--previous-online` when the old container was kept running and `--reason` for a short, non-sensitive diagnostic. `sweep` reports a deployment delay after five minutes by default, then an incomplete release after ten minutes. Configure the first threshold with `DEPLOY_NOTIFIER_DELAY_THRESHOLD`.
+`event` accepts `started`, `succeeded`, and `failed`. A failure event may use `--previous-online` when the old container was kept running and `--reason` for a short, non-sensitive diagnostic. `sweep` reports a deployment delay after five minutes by default, then an incomplete release after ten minutes. It stays silent about a release whose failure was already reported. Configure the first threshold with `DEPLOY_NOTIFIER_DELAY_THRESHOLD`.
 When several pushes land close together, a newer release of the same project and repository supersedes the older pending ones: they stay silent and the newer message lists them under `Supersedes`.
-`pending` is used by the updater to retry only releases that previously failed their final readiness check.
+`pending` is used by the updater to retry only releases that still wait for their final outcome.
 `history` prints the release events kept locally for up to 30 days. It is intentionally a local operational history, not a database or central audit system.
 `version` prints the version set at build time. `install` copies the running executable to `<target>/deploy-telegram-notifier` atomically; `--hold` then waits for `SIGTERM`, and `--check` only verifies that the installed copy has the same SHA-256. Neither needs the Telegram configuration: they are the installer image's command and health check.
-`test --scenario failure|recovery|delayed|rollback` sends synthetic Telegram events through the same state machine without touching Docker, migrations, or a real project. `rollback` sends the preceding two synthetic successful deploys as context, then the rollback result.
+`test --scenario failure|recovery|delayed|rollback` sends synthetic Telegram events through the same state machine without touching Docker, migrations, a real project, or the saved history. `rollback` sends the preceding two synthetic successful deploys as context, then the rollback result.
 
 ## Build and release
 

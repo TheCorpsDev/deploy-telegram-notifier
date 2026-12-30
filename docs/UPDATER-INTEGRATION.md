@@ -42,7 +42,7 @@ sudo install -d -m 755 /etc/systemd/system/docker-digest-updater.service.d
 sudo install -m 644 deploy/docker-digest-updater.override.conf /etc/systemd/system/docker-digest-updater.service.d/deploy-telegram-notifier.conf
 sudo systemctl daemon-reload
 sudo systemctl restart docker-digest-updater.service
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test'
+sudo /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test
 ```
 
 From then on a new `v*` tag publishes the image, and the updater deploys it like any other service: it sends `started` with the old binary, recreates the container, which installs the new binary, waits for the health check and sends `succeeded` with the new binary. Telegram receives a `Deploy Succeeded` message for the project `deploy-telegram-notifier`.
@@ -51,11 +51,11 @@ Until the first installation the binary does not exist and the updater simply sk
 
 #### Moving from a manually installed binary
 
-Keep `/usr/local/bin/deploy-telegram-notifier` as a fallback. Going back only takes setting `DEPLOY_TELEGRAM_NOTIFIER_BIN=/usr/local/bin/deploy-telegram-notifier` in the drop-in again, followed by `daemon-reload` and a restart of the updater.
+Keep `/usr/local/bin/deploy-telegram-notifier` as a fallback. Going back only takes setting `DEPLOY_TELEGRAM_NOTIFIER_BIN=/usr/local/bin/deploy-telegram-notifier` in the drop-in again, together with `EnvironmentFile=/etc/deploy-telegram-notifier.env` if that binary is `v0.4.0` or older, followed by `daemon-reload` and a restart of the updater.
 
 #### Rollback
 
-Run the `Release` workflow manually with `ref` set to an earlier tag: it republishes that version as `deploy-telegram-notifier-production`, and the updater installs it. Only tags from `v0.4.0` on contain the installer; older versions are rolled back through the manual fallback above. The notifier reports a republished revision that was already online as a rollback. Every release, and every version you roll back to, must read the `state.json` written by the others; keep state changes backward compatible.
+Run the `Release` workflow manually with `ref` set to an earlier tag: it republishes that version as `deploy-telegram-notifier-production`, and the updater installs it. Only tags from `v0.4.0` on contain the installer; older versions are rolled back through the manual fallback above. The workflow builds only existing `vX.Y.Z` tags on commits already merged into `main`. Up to `v0.4.0` the notifier reads its settings only from the environment: before going back to one of those versions, add `EnvironmentFile=/etc/deploy-telegram-notifier.env` to the drop-in, reload systemd and restart the updater. The notifier reports a republished revision that was already online as a rollback. Every release, and every version you roll back to, must read the `state.json` written by the others; keep state changes backward compatible.
 
 #### Verifying the image
 
@@ -94,7 +94,7 @@ sudo install -m 755 deploy-telegram-notifier-linux-amd64 /usr/local/bin/deploy-t
 
 Then install the drop-in as above, with `DEPLOY_TELEGRAM_NOTIFIER_BIN=/usr/local/bin/deploy-telegram-notifier`, and repeat these steps for every release.
 
-For a user systemd service, put the same environment variables in the user service environment instead of a root-owned file and set `DEPLOY_TELEGRAM_NOTIFIER_BIN` to the installed binary.
+For a user systemd service, keep the settings in a private file of that user, point `DEPLOY_NOTIFIER_ENV_FILE` at it and set `DEPLOY_TELEGRAM_NOTIFIER_BIN` to the installed binary.
 
 ## Required Compose labels
 
@@ -113,21 +113,24 @@ The project image workflow must add the OCI labels listed in the main README. Th
 ## Operational behavior
 
 - `pull`, `migration`, `recreate`, and health-check failures send one immediate, deduplicated message with a short safe reason.
-- A deployment still incomplete after five minutes sends one delayed notification; after ten minutes it sends the existing incomplete-release failure. Set `DEPLOY_NOTIFIER_DELAY_THRESHOLD` to change the first threshold.
+- A failed pull is recorded under the image digest. When the same image is deployed later, the two records become one release and the success is reported as a recovery.
+- A deployment still incomplete after five minutes sends one delayed notification; after ten minutes it sends the existing incomplete-release failure. Neither is sent for a release whose failure was already reported. Set `DEPLOY_NOTIFIER_DELAY_THRESHOLD` to change the first threshold.
 - A successful notification is sent once all expected services for one run are healthy and the public health URL returns `200`. A release that had emitted a failure first is reported as recovered.
 - Republishing a revision that was already successfully online after a newer revision is reported as a rollback.
 - A newer release of the same project and repository supersedes the older ones still waiting for an outcome: the shared image tag already points past them, so they could never become fully healthy. Superseded releases send no delayed or failure messages, `pending` ignores them, and the newer release lists them in a `Supersedes: #59, #62` line. Build numbers decide which release is newer; a late event for an older build is recorded but stays silent. Releases of different repositories never supersede each other.
+- `sweep` runs at every updater cycle: it sends the delay and incomplete-release messages and removes state older than thirty days.
 - `history --project my-project` lists the local 30-day release history.
-- The existing updater invokes `pending` only after a deployment failure, allowing readiness recovery without turning the notifier into uptime monitoring.
+- The updater invokes `pending` at every cycle for the containers that already run the latest image. It succeeds only while their release still waits for an outcome, so a failed readiness check can recover without turning the notifier into uptime monitoring.
+- Telegram delivery is retried at every cycle. A message that Telegram refuses as such, for example because it is too long, is sent once more as plain text without buttons. The bot token never appears in the logged errors.
+- A damaged `state.json` is renamed to `state.json.corrupt`, reported once on Telegram, and replaced by an empty state.
 
 ## Safe notification tests
 
-Load the protected environment and run a synthetic scenario with the binary the updater uses (`/opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier` with the installer container, `/usr/local/bin/deploy-telegram-notifier` otherwise). These commands only write isolated `deploy-notifier-test-*` entries to the notifier state; they do not use Docker or modify a deployed application.
+Run a synthetic scenario with the binary the updater uses (`/opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier` with the installer container, `/usr/local/bin/deploy-telegram-notifier` otherwise). These commands work on a temporary state: they do not use Docker, modify a deployed application, or interfere with a deployment in progress.
 
 ```bash
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario failure'
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario recovery'
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario delayed'
-sudo sh -c 'set -a; . /etc/deploy-telegram-notifier.env; set +a; exec /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario rollback'
+sudo /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario failure
+sudo /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario recovery
+sudo /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario delayed
+sudo /opt/apps/deploy-telegram-notifier/bin/deploy-telegram-notifier test --scenario rollback
 ```
-- `sweep` reports an incomplete release after ten minutes and removes state older than thirty days.
